@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""把自己的 GitHub 项目整理成 Markdown 并复制到剪贴板。
+"""把自己的 GitHub 项目整理成文本 / Markdown，支持复制到剪贴板或导出为文件。
 
 流程：
 1. 首次运行填入 GitHub Token，验证通过后只保存在本目录的 token.txt；
-2. 之后窗口里只有一个按钮，点击后获取当前账号名下的全部仓库并写入剪贴板。
+2. 主界面可一键复制到剪贴板，也可勾选 MD / txt 后导出为文件（弹出另存为窗口选路径）。
 
 只使用 Python 标准库，只访问 GitHub 的只读接口：
 - GET /user（验证 Token）
@@ -23,11 +23,14 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from tkinter import filedialog
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 APP_TITLE = "GitHub 项目 → Markdown"
 API_ROOT = "https://api.github.com"
 TOKEN_FILE = Path(__file__).resolve().parent / "token.txt"
+# 另存为窗口默认打开的目录；换机器不存在该目录时会自动回退到桌面或脚本目录。
+PREFERRED_EXPORT_DIR = Path(r"C:\Users\Administrator\Desktop\工作区(测试别动)\复制项目为Markdown")
 REQUEST_TIMEOUT = 25
 PER_PAGE = 100
 MAX_PAGES = 100
@@ -225,6 +228,11 @@ def _parse_github_time(value: Any) -> Optional[datetime]:
 
 
 def format_repo(repo: Dict[str, Any]) -> str:
+    """纯文本条目（用于 txt 导出与剪贴板）：每个项目 4 行。"""
+    return "\n".join(format_repo_lines(repo))
+
+
+def format_repo_lines(repo: Dict[str, Any]) -> Tuple[str, str, str, str]:
     name = _clean_inline(repo.get("name")) or "未命名"
     description = _clean_inline(repo.get("description")) or "无"
 
@@ -253,19 +261,95 @@ def format_repo(repo: Dict[str, Any]) -> str:
     )
     recent = pushed.astimezone().strftime("%Y-%m-%d") if pushed is not None else "未知"
 
-    return "\n".join(
-        (
-            "项目名: %s" % name,
-            "项目描述: %s" % description,
-            "项目标签: %s" % tags,
-            "项目star: %s 协议: %s 最近更改: %s" % (star_text, spdx, recent),
-        )
+    return (
+        "项目名: %s" % name,
+        "项目描述: %s" % description,
+        "项目标签: %s" % tags,
+        "项目star: %s 协议: %s 最近更改: %s" % (star_text, spdx, recent),
     )
 
 
+def _escape_md(text: str) -> str:
+    """转义会破坏 Markdown 行内结构的字符，保留中文与常见标点。"""
+    for ch in ("\\", "`", "*", "_", "[", "]", "<", ">"):
+        text = text.replace(ch, "\\" + ch)
+    return text
+
+
 def format_markdown(repos: List[Dict[str, Any]]) -> str:
+    """真正的 Markdown 文档：一级标题 + 每个项目二级标题与无序列表。"""
+    lines = [
+        "# GitHub 项目汇总",
+        "",
+        "- 导出时间：%s" % datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "- 项目数量：%d" % len(repos),
+    ]
+    for repo in repos:
+        name = _clean_inline(repo.get("name")) or "未命名"
+        description = _clean_inline(repo.get("description")) or "无"
+
+        topics = repo.get("topics")
+        if isinstance(topics, list):
+            tag_items = [
+                "`%s`" % _md_inline_code(_clean_inline(item))
+                for item in topics
+                if _clean_inline(item)
+            ]
+        else:
+            tag_items = []
+        tags_md = " ".join(tag_items) if tag_items else "无"
+
+        license_info = repo.get("license")
+        spdx = _clean_inline(license_info.get("spdx_id")) if isinstance(license_info, dict) else ""
+        if not spdx or spdx.upper() == "NOASSERTION":
+            spdx = "未声明"
+
+        stars = repo.get("stargazers_count")
+        star_text = str(stars) if isinstance(stars, int) and not isinstance(stars, bool) and stars >= 0 else "0"
+
+        pushed = _parse_github_time(
+            repo.get("pushed_at") or repo.get("updated_at") or repo.get("created_at")
+        )
+        recent = pushed.astimezone().strftime("%Y-%m-%d") if pushed is not None else "未知"
+
+        lines += [
+            "",
+            "---",
+            "",
+            "## %s" % _escape_md(name),
+            "",
+            "- **项目描述**：%s" % _escape_md(description),
+            "- **项目标签**：%s" % tags_md,
+            "- **项目 Star**：%s" % star_text,
+            "- **协议**：%s" % _escape_md(spdx),
+            "- **最近更改**：%s" % recent,
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def format_plain_text(repos: List[Dict[str, Any]]) -> str:
     """每个项目一个四行文本块，块与块之间空一行。"""
     return "\n\n".join(format_repo(repo) for repo in repos)
+
+
+def format_content(repos: List[Dict[str, Any]], fmt: str) -> str:
+    return format_markdown(repos) if fmt == "md" else format_plain_text(repos)
+
+
+def default_export_dir() -> Path:
+    """另存为默认目录：优先主人指定目录，换电脑不存在时依次回退到桌面、脚本目录。"""
+    candidates = [PREFERRED_EXPORT_DIR, Path.home() / "Desktop", Path(__file__).resolve().parent]
+    for folder in candidates:
+        try:
+            if folder.is_dir():
+                return folder
+        except OSError:
+            continue
+    return Path.cwd()
+
+
+def _md_inline_code(text: str) -> str:
+    return text.replace("`", "")
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +369,7 @@ class RepoMarkdownApp:
 
     WINDOW_WIDTH = 540
     TOKEN_HEIGHT = 320
-    MAIN_HEIGHT = 430
+    MAIN_HEIGHT = 520
 
     def __init__(self, root: tk.Tk, token_file: Optional[Path] = None) -> None:
         self.root = root
@@ -294,6 +378,7 @@ class RepoMarkdownApp:
         self.current_view = ""
         self._validating = False
         self._copying = False
+        self._exporting = False
         self._pending_jobs = 0
         self._poll_job: Optional[str] = None
         self._queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()  # type: ignore[valid-type]
@@ -459,7 +544,7 @@ class RepoMarkdownApp:
         ).pack(fill="x")
         tk.Label(
             format_inner,
-            text="标签来自 GitHub Topics，英文逗号连接。\n最近更改为最近一次推送日期（本机时区）。",
+            text="上方预览为 txt / 剪贴板纯文本块；勾选 MD 导出的文件为 # 标题 + 列表排版。\n最近更改为最近一次推送日期（本机时区）。",
             font=(self._font, 9),
             bg=CARD,
             fg=MUTED,
@@ -487,7 +572,63 @@ class RepoMarkdownApp:
         )
         self.copy_btn.pack()
 
-        self.status_var = tk.StringVar(value="点击按钮，复制全部项目到剪贴板")
+        # 导出文件行：小按钮 + MD / txt 互斥勾选框
+        export_row = tk.Frame(box, bg=BG)
+        export_row.pack(pady=(18, 0))
+
+        self.export_btn = tk.Button(
+            export_row,
+            text="导出为文件",
+            command=self._on_export_clicked,
+            font=(self._font, 10, "bold"),
+            bg=PRIMARY,
+            fg="#FFFFFF",
+            activebackground=PRIMARY_ACTIVE,
+            activeforeground="#FFFFFF",
+            disabledforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            pady=5,
+            padx=14,
+        )
+        self.export_btn.pack(side="left", padx=(0, 14))
+
+        self.export_fmt_var = tk.StringVar(value="md")
+        self.md_check = tk.Checkbutton(
+            export_row,
+            text="MD",
+            variable=self.export_fmt_var,
+            onvalue="md",
+            offvalue="",
+            command=lambda: self._on_fmt_toggled("md"),
+            font=(self._font, 10),
+            bg=BG,
+            fg=TEXT,
+            activebackground=BG,
+            selectcolor="#FFFFFF",
+            cursor="hand2",
+        )
+        self.md_check.pack(side="left", padx=(0, 8))
+
+        self.txt_check = tk.Checkbutton(
+            export_row,
+            text="txt",
+            variable=self.export_fmt_var,
+            onvalue="txt",
+            offvalue="",
+            command=lambda: self._on_fmt_toggled("txt"),
+            font=(self._font, 10),
+            bg=BG,
+            fg=TEXT,
+            activebackground=BG,
+            selectcolor="#FFFFFF",
+            cursor="hand2",
+        )
+        self.txt_check.pack(side="left")
+
+        self.status_var = tk.StringVar(value="复制到剪贴板，或勾选 MD / txt 导出为文件")
         self.status_label = tk.Label(
             box,
             textvariable=self.status_var,
@@ -556,6 +697,20 @@ class RepoMarkdownApp:
                 cursor="hand2",
             )
 
+    def _set_export_busy(self, busy: bool) -> None:
+        state = "disabled" if busy else "normal"
+        cursor = "arrow" if busy else "hand2"
+        if busy:
+            self.export_btn.configure(
+                state=state, text="正在导出…", bg=PRIMARY_DISABLED, cursor=cursor
+            )
+        else:
+            self.export_btn.configure(
+                state=state, text="导出为文件", bg=PRIMARY, cursor=cursor
+            )
+        self.md_check.configure(state=state, cursor=cursor)
+        self.txt_check.configure(state=state, cursor=cursor)
+
     # ----- 后台任务与结果回收（避免在子线程里直接操作 Tk） ------------------
 
     def _start_worker(self, target: Callable[[], None]) -> None:
@@ -585,6 +740,10 @@ class RepoMarkdownApp:
             self._on_copied(payload[0], payload[1])
         elif kind == "copy_error":
             self._on_copy_error(payload[0], payload[1])
+        elif kind == "exported":
+            self._on_exported(payload[0], payload[1], payload[2])
+        elif kind == "export_error":
+            self._on_export_error(payload[0], payload[1], payload[2])
 
     def _validate_worker(self, token: str) -> None:
         try:
@@ -601,7 +760,7 @@ class RepoMarkdownApp:
     def _copy_worker(self, token: str) -> None:
         try:
             repos = fetch_all_repos(token)
-            markdown = format_markdown(repos)
+            content = format_content(repos, "md")
         except AuthError as exc:
             self._queue.put(("copy_error", ("auth", str(exc))))
         except AppError as exc:
@@ -609,7 +768,27 @@ class RepoMarkdownApp:
         except Exception:
             self._queue.put(("copy_error", ("other", "获取项目时发生未知错误，请稍后重试。")))
         else:
-            self._queue.put(("copied", (markdown, len(repos))))
+            self._queue.put(("copied", (content, len(repos))))
+
+    def _export_worker(self, token: str, target: Path, fmt: str) -> None:
+        try:
+            repos = fetch_all_repos(token)
+            content = format_content(repos, fmt)
+            # txt 用 utf-8-sig 兼容 Windows 记事本；md 用标准 utf-8（均兼容换行）
+            encoding = "utf-8-sig" if fmt == "txt" else "utf-8"
+            with target.open("w", encoding=encoding, newline="\n") as fh:
+                fh.write(content)
+        except AuthError as exc:
+            self._queue.put(("export_error", ("auth", str(exc), str(target))))
+        except OSError as exc:
+            reason = exc.strerror or str(exc)
+            self._queue.put(("export_error", ("other", "写入文件失败：%s" % reason, str(target))))
+        except AppError as exc:
+            self._queue.put(("export_error", ("other", str(exc), str(target))))
+        except Exception:
+            self._queue.put(("export_error", ("other", "导出时发生未知错误，请稍后重试。", str(target))))
+        else:
+            self._queue.put(("exported", (str(target), fmt, len(repos))))
 
     # ----- 事件处理：Token --------------------------------------------------
 
@@ -690,6 +869,67 @@ class RepoMarkdownApp:
             self._set_status("已获取项目，但写入剪贴板失败，请再点一次按钮重试。", DANGER)
             return
         self._set_status("已复制 %d 个项目到剪贴板" % count, SUCCESS)
+
+    # ----- 事件处理：导出文件 -----------------------------------------------
+
+    def _on_fmt_toggled(self, source: str) -> None:
+        """互斥勾选：点哪个就选中哪个、取消另一个；不允许两个都不勾。"""
+        self.export_fmt_var.set(source)
+
+    def _on_export_clicked(self) -> None:
+        if self._exporting or not self.token:
+            return
+        fmt = self.export_fmt_var.get()
+        if fmt not in ("md", "txt"):
+            fmt = "md"
+        ext = ".md" if fmt == "md" else ".txt"
+        filetypes = [("Markdown 文件", "*.md"), ("所有文件", "*.*")] if fmt == "md" else [("文本文件", "*.txt"), ("所有文件", "*.*")]
+
+        # 先在主线程弹出 Windows 原生另存为窗口（避免在子线程弹窗导致句柄/焦点问题）
+        chosen = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="选择导出位置与文件名",
+            initialdir=str(default_export_dir()),
+            initialfile="GitHub项目_%s%s" % (datetime.now().strftime("%Y%m%d_%H%M%S"), ext),
+            defaultextension=ext,
+            filetypes=filetypes,
+        )
+        if not chosen:
+            self._set_status("已取消导出，未生成文件。", MUTED)
+            return
+
+        target = Path(chosen)
+        # 用户手动删掉了扩展名时按所选格式补齐
+        if target.suffix.lower() not in (".md", ".txt"):
+            target = target.with_name(target.name + ext)
+            fmt = target.suffix.lower().lstrip(".")
+        else:
+            # 用户自己把后缀改成了 .md / .txt，按最终扩展名导出对应格式
+            fmt = target.suffix.lower().lstrip(".")
+            self.export_fmt_var.set(fmt)
+
+        self._exporting = True
+        self._set_export_busy(True)
+        self._set_status("正在获取项目并导出到：%s" % str(target), MUTED)
+        token = self.token
+        self._start_worker(lambda: self._export_worker(token, target, fmt))
+
+    def _on_exported(self, path: str, fmt: str, count: int) -> None:
+        self._exporting = False
+        self._set_export_busy(False)
+        self._set_status("已导出 %d 个项目（.%s）：%s" % (count, fmt, path), SUCCESS)
+
+    def _on_export_error(self, kind: str, message: str, path: str) -> None:
+        self._exporting = False
+        self._set_export_busy(False)
+        if kind == "auth":
+            self.token = ""
+            remove_token(self.token_file)
+            self._set_status("", MUTED)
+            self._show_token()
+            self._set_token_message("Token 已失效或已被撤销，请重新填写。")
+            return
+        self._set_status("%s（目标：%s）" % (message, path), DANGER)
 
     def _on_copy_error(self, kind: str, message: str) -> None:
         self._copying = False
