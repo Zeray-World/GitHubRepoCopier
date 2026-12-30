@@ -345,6 +345,9 @@ def format_repo_lines(repo: Dict[str, Any], include_dirs: bool = False) -> Tuple
     else:
         star_text = "0"
 
+    created = _parse_github_time(repo.get("created_at"))
+    first = created.astimezone().strftime("%Y-%m-%d") if created is not None else "未知"
+
     pushed = _parse_github_time(
         repo.get("pushed_at") or repo.get("updated_at") or repo.get("created_at")
     )
@@ -354,7 +357,7 @@ def format_repo_lines(repo: Dict[str, Any], include_dirs: bool = False) -> Tuple
         "项目名: %s" % name,
         "项目描述: %s" % description,
         "项目标签: %s" % tags,
-        "项目star: %s 协议: %s 最近更改: %s" % (star_text, spdx, recent),
+        "项目star: %s 协议: %s 首次提交: %s 最近更改: %s" % (star_text, spdx, first, recent),
     )
     if include_dirs:
         entries, note = _dir_note_or_list(repo)
@@ -411,6 +414,9 @@ def format_markdown(
         stars = repo.get("stargazers_count")
         star_text = str(stars) if isinstance(stars, int) and not isinstance(stars, bool) and stars >= 0 else "0"
 
+        created = _parse_github_time(repo.get("created_at"))
+        first = created.astimezone().strftime("%Y-%m-%d") if created is not None else "未知"
+
         pushed = _parse_github_time(
             repo.get("pushed_at") or repo.get("updated_at") or repo.get("created_at")
         )
@@ -426,6 +432,7 @@ def format_markdown(
             "- **项目标签**：%s" % tags_md,
             "- **项目 Star**：%s" % star_text,
             "- **协议**：%s" % _escape_md(spdx),
+            "- **首次提交**：%s" % first,
             "- **最近更改**：%s" % recent,
         ]
         if include_dirs:
@@ -1049,7 +1056,7 @@ class RepoMarkdownApp:
             "项目名: 项目名称\n"
             "项目描述: 项目简介\n"
             "项目标签: 标签1,标签2,标签3\n"
-            "项目star: 星标数 协议: 协议名 最近更改: YYYY-MM-DD"
+            "项目star: 星标数 协议: 协议名 首次提交: YYYY-MM-DD 最近更改: YYYY-MM-DD"
         )
         tk.Label(
             format_inner,
@@ -1059,6 +1066,7 @@ class RepoMarkdownApp:
             fg="#374151",
             anchor="w",
             justify="left",
+            wraplength=486,
         ).pack(fill="x")
         tk.Label(
             format_inner,
