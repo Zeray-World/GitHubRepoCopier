@@ -4,8 +4,10 @@
 流程：
 1. 首次运行填入 GitHub Token，验证通过后只保存在本目录的 token.txt；
 2. 主界面可一键复制到剪贴板，也可勾选 MD / txt 后导出为文件（弹出另存为窗口选路径）；
-3. 可勾选「同时输出项目目录」（固定只输出一层根目录，层数不可指定），开头固定附用户名与个人简介；
-4. 「检查泄露风险」支持沿用或临时输入 Token，逐个仓库只读检查 .git 残留、敏感文件、Token 与隐私，
+3. 可勾选「同时输出项目目录」（固定只输出一层根目录，层数不可指定；目录行排在项目块最后），开头固定附用户名与个人简介；
+4. 可勾选「复制是否有发布版」：对每个仓库读取 GitHub Releases，有发布版的仓库另起一行
+   输出「有发布版X个:名称 -- 提交日期」（最多列最新 3 个，日期取发布版发布时间，本机时区），位于目录行之前；
+5. 「检查泄露风险」支持沿用或临时输入 Token，逐个仓库只读检查 .git 残留、敏感文件、Token 与隐私，
    全程显示总进度、当前仓库进度、实时日志与脱敏报告。
 
 只使用 Python 标准库，只访问 GitHub 的只读接口：
@@ -13,6 +15,7 @@
 - GET /user/repos（读取当前账号名下的仓库）
 - GET /repos/{owner}/{repo}/git/trees/...（读取根目录一层或完整文件树）
 - GET /repos/{owner}/{repo}/git/blobs/{sha}（泄露检查中按需读取小体积文本内容）
+- GET /repos/{owner}/{repo}/releases（勾选「复制是否有发布版」时读取发布版列表）
 """
 
 from __future__ import annotations
@@ -44,6 +47,8 @@ PREFERRED_EXPORT_DIR = Path(r"C:\Users\Administrator\Desktop\工作区(测试别
 REQUEST_TIMEOUT = 25
 PER_PAGE = 100
 MAX_PAGES = 100
+# 「复制是否有发布版」最多列出最新几个发布版（总数仍按仓库真实发布版数量显示）
+RELEASE_KEEP = 3
 
 # 泄露检查参数：单文件与单仓库扫描上限，避免大仓库把 API 额度打满
 SCAN_MAX_FILE_BYTES = 512 * 1024
@@ -129,8 +134,8 @@ def _api_error_message(body: bytes) -> str:
     return ""
 
 
-def _request_json(url: str, token: str) -> Any:
-    """发起一次只读 GET 请求，并把底层异常转换成中文提示。"""
+def _request_json_ex(url: str, token: str) -> Tuple[Any, Dict[str, str]]:
+    """发起一次只读 GET 请求，返回 (JSON 数据, 小写键的响应头)，并把底层异常转换成中文提示。"""
     request = urllib.request.Request(
         url,
         headers={
@@ -144,6 +149,7 @@ def _request_json(url: str, token: str) -> Any:
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
             raw = response.read()
+            response_headers = {str(k).lower(): str(v) for k, v in (response.headers or {}).items()}
     except urllib.error.HTTPError as exc:
         body = b""
         try:
@@ -176,9 +182,14 @@ def _request_json(url: str, token: str) -> Any:
         raise AppError("网络请求超时，请检查网络后重试。") from None
 
     try:
-        return json.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8")), response_headers
     except (ValueError, UnicodeError):
         raise AppError("GitHub 返回了无法解析的数据，请稍后重试。") from None
+
+
+def _request_json(url: str, token: str) -> Any:
+    """发起一次只读 GET 请求，只返回 JSON 数据。"""
+    return _request_json_ex(url, token)[0]
 
 
 def validate_token(token: str) -> str:
@@ -284,6 +295,48 @@ def fetch_repo_root_entries(repo: Dict[str, Any], token: str) -> List[str]:
     return names
 
 
+def _link_last_page(link_header: str) -> int:
+    """从 GitHub 分页响应头 Link 中解析 rel="last" 的页码，解析不到返回 0。"""
+    for part in (link_header or "").split(","):
+        if 'rel="last"' in part:
+            match = re.search(r"[?&]page=(\d+)", part)
+            if match:
+                return int(match.group(1))
+    return 0
+
+
+def fetch_repo_releases(
+    repo: Dict[str, Any], token: str, keep: int = RELEASE_KEEP
+) -> Dict[str, Any]:
+    """读取仓库发布版列表（只读）：返回 {"total": 仓库发布版总数, "items": [{"name","date"}...]}。
+
+    只保留最新 keep 个用于展示；一次请求取 100 个，若发布版超过 100 个再补查最后一页来核准总数。
+    """
+    base = "%s/repos/%s/releases" % (API_ROOT, _repo_api_path(repo))
+    batch, headers = _request_json_ex(base + "?per_page=100", token)
+    if not isinstance(batch, list):
+        raise AppError("GitHub 返回的发布版数据格式不符合预期。")
+    total = len(batch)
+    link = headers.get("link", "")
+    if len(batch) >= 100 and 'rel="next"' in link:
+        last_page = _link_last_page(link)
+        if last_page > 1:
+            tail, _ = _request_json_ex("%s?per_page=100&page=%d" % (base, last_page), token)
+            if isinstance(tail, list):
+                total = (last_page - 1) * 100 + len(tail)
+
+    items: List[Dict[str, str]] = []
+    for release in batch[: max(1, keep)]:
+        if not isinstance(release, dict):
+            continue
+        name = _clean_inline(release.get("name")) or _clean_inline(release.get("tag_name")) or "未命名"
+        # 提交日期口径：发布版的发布时间（published_at），缺失时退回创建时间（created_at）
+        published = _parse_github_time(release.get("published_at") or release.get("created_at"))
+        date_text = published.astimezone().strftime("%Y-%m-%d") if published is not None else "未知"
+        items.append({"name": name, "date": date_text})
+    return {"total": max(total, len(items)), "items": items}
+
+
 # ---------------------------------------------------------------------------
 # Markdown 格式化
 # ---------------------------------------------------------------------------
@@ -316,12 +369,47 @@ def _dir_note_or_list(repo: Dict[str, Any]) -> Tuple[Optional[List[str]], str]:
     return None, "未获取"
 
 
-def format_repo(repo: Dict[str, Any], include_dirs: bool = False) -> str:
-    """纯文本条目：默认每个项目 4 行；勾选目录时追加第 5 行项目目录。"""
-    return "\n".join(format_repo_lines(repo, include_dirs=include_dirs))
+def _release_note(repo: Dict[str, Any]) -> Optional[str]:
+    """取出 worker 预取的发布版结果，拼成一行「有发布版X个:名称 -- 日期」。
+
+    返回 None 表示该项目不输出该行（没有发布版或未获取）。
+    """
+    info = repo.get("_releases")
+    if not isinstance(info, dict):
+        return None
+    error = info.get("error")
+    if isinstance(error, str) and error.strip():
+        return "有发布版:获取失败：%s" % _clean_inline(error)
+    items = info.get("items")
+    if not isinstance(items, list):
+        return None
+    parts: List[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = _clean_inline(item.get("name")) or "未命名"
+        date_text = _clean_inline(item.get("date")) or "未知"
+        parts.append("%s -- %s" % (name, date_text))
+    if not parts:
+        return None
+    total = info.get("total")
+    if not isinstance(total, int) or isinstance(total, bool) or total < len(parts):
+        total = len(parts)
+    return "有发布版%d个:%s" % (total, "；".join(parts))
 
 
-def format_repo_lines(repo: Dict[str, Any], include_dirs: bool = False) -> Tuple[str, ...]:
+def format_repo(
+    repo: Dict[str, Any], include_dirs: bool = False, include_releases: bool = False
+) -> str:
+    """纯文本条目：默认每个项目 4 行；勾选目录追加项目目录行，勾选发布版追加发布版行。"""
+    return "\n".join(
+        format_repo_lines(repo, include_dirs=include_dirs, include_releases=include_releases)
+    )
+
+
+def format_repo_lines(
+    repo: Dict[str, Any], include_dirs: bool = False, include_releases: bool = False
+) -> Tuple[str, ...]:
     name = _clean_inline(repo.get("name")) or "未命名"
     description = _clean_inline(repo.get("description")) or "无"
 
@@ -353,18 +441,23 @@ def format_repo_lines(repo: Dict[str, Any], include_dirs: bool = False) -> Tuple
     )
     recent = pushed.astimezone().strftime("%Y-%m-%d") if pushed is not None else "未知"
 
-    lines = (
+    lines = [
         "项目名: %s" % name,
         "项目描述: %s" % description,
         "项目标签: %s" % tags,
         "项目star: %s 协议: %s 首次提交: %s 最近更改: %s" % (star_text, spdx, first, recent),
-    )
+    ]
+    if include_releases:
+        release_line = _release_note(repo)
+        if release_line:
+            lines.append(release_line)
     if include_dirs:
         entries, note = _dir_note_or_list(repo)
         if entries is not None:
-            return lines + ("项目目录（一层）: %s" % ("、".join(entries) if entries else "空目录"),)
-        return lines + ("项目目录（一层）: %s" % note,)
-    return lines
+            lines.append("项目目录（一层）: %s" % ("、".join(entries) if entries else "空目录"))
+        else:
+            lines.append("项目目录（一层）: %s" % note)
+    return tuple(lines)
 
 
 def _escape_md(text: str) -> str:
@@ -378,6 +471,7 @@ def format_markdown(
     repos: List[Dict[str, Any]],
     include_dirs: bool = False,
     profile: Optional[Dict[str, str]] = None,
+    include_releases: bool = False,
 ) -> str:
     """真正的 Markdown 文档：个人信息头部 + 一级标题 + 每个项目二级标题与无序列表。"""
     info = profile or {}
@@ -435,6 +529,13 @@ def format_markdown(
             "- **首次提交**：%s" % first,
             "- **最近更改**：%s" % recent,
         ]
+        if include_releases:
+            release_line = _release_note(repo)
+            if release_line:
+                # 另起一行单独成段（前后空一行），避免被 Markdown 并入相邻的列表项；目录行排在最后
+                lines += ["", _escape_md(release_line)]
+                if include_dirs:
+                    lines.append("")
         if include_dirs:
             entries, note = _dir_note_or_list(repo)
             if entries is not None:
@@ -450,12 +551,16 @@ def format_plain_text(
     repos: List[Dict[str, Any]],
     include_dirs: bool = False,
     profile: Optional[Dict[str, str]] = None,
+    include_releases: bool = False,
 ) -> str:
-    """开头为用户名与个人简介，之后每个项目一个四行（或含目录五行）文本块。"""
+    """开头为用户名与个人简介，之后每个项目一个四行（或含目录/发布版）文本块。"""
     info = profile or {}
     login = _clean_inline(info.get("login")) or "未知"
     bio = _clean_inline(info.get("bio")) or "无"
-    body = "\n\n".join(format_repo(repo, include_dirs=include_dirs) for repo in repos)
+    body = "\n\n".join(
+        format_repo(repo, include_dirs=include_dirs, include_releases=include_releases)
+        for repo in repos
+    )
     header = "用户名: %s\n个人简介: %s" % (login, bio)
     return header + ("\n\n" + body + "\n" if body else "\n")
 
@@ -465,10 +570,15 @@ def format_content(
     fmt: str,
     include_dirs: bool = False,
     profile: Optional[Dict[str, str]] = None,
+    include_releases: bool = False,
 ) -> str:
     if fmt == "md":
-        return format_markdown(repos, include_dirs=include_dirs, profile=profile)
-    return format_plain_text(repos, include_dirs=include_dirs, profile=profile)
+        return format_markdown(
+            repos, include_dirs=include_dirs, profile=profile, include_releases=include_releases
+        )
+    return format_plain_text(
+        repos, include_dirs=include_dirs, profile=profile, include_releases=include_releases
+    )
 
 
 def default_export_dir() -> Path:
@@ -884,7 +994,19 @@ class RepoMarkdownApp:
 
     WINDOW_WIDTH = 560
     TOKEN_HEIGHT = 320
-    MAIN_HEIGHT = 640
+    MAIN_HEIGHT = 720
+    # 格式预览的基础行（与 txt 导出结构一致）；勾选选项后在 star 行下方按输出顺序动态追加示例行
+    PREVIEW_BASE_LINES = (
+        "用户名: GitHub用户名",
+        "个人简介: GitHub bio（无则填无）",
+        "",
+        "项目名: 项目名称",
+        "项目描述: 项目简介",
+        "项目标签: 标签1,标签2,标签3",
+        "项目star: 星标数 协议: 协议名 首次提交: YYYY-MM-DD 最近更改: YYYY-MM-DD",
+    )
+    PREVIEW_RELEASE_EXAMPLE = "有发布版2个:名称1 -- YYYY-MM-DD；名称2 -- YYYY-MM-DD"
+    PREVIEW_DIR_EXAMPLE = "项目目录（一层）: src/、README.md"
 
     def __init__(self, root: tk.Tk, token_file: Optional[Path] = None) -> None:
         self.root = root
@@ -1050,17 +1172,11 @@ class RepoMarkdownApp:
             wraplength=486,
         ).pack(fill="x", pady=(3, 8))
 
-        preview = (
-            "用户名: GitHub用户名\n"
-            "个人简介: GitHub bio（无则填无）\n\n"
-            "项目名: 项目名称\n"
-            "项目描述: 项目简介\n"
-            "项目标签: 标签1,标签2,标签3\n"
-            "项目star: 星标数 协议: 协议名 首次提交: YYYY-MM-DD 最近更改: YYYY-MM-DD"
-        )
+        # 格式预览：基础字段固定展示；勾选选项后在 star 行下面动态出现发布版/目录示例行
+        self.preview_var = tk.StringVar(value=self._preview_text())
         tk.Label(
             format_inner,
-            text=preview,
+            textvariable=self.preview_var,
             font=(self._font, 10),
             bg=CARD,
             fg="#374151",
@@ -1070,7 +1186,10 @@ class RepoMarkdownApp:
         ).pack(fill="x")
         tk.Label(
             format_inner,
-            text="上方预览为 txt 导出样式；一键复制与 MD 导出为 # 标题 + 列表排版。\n勾选下方目录选项后，每个项目额外附带一层根目录（层数固定不可改）。",
+            text="上方预览为 txt 导出样式；一键复制与 MD 导出为 # 标题 + 列表排版。\n"
+            "勾选「复制是否有发布版」后，预览会追加发布版示例行（有发布版的项目另起一行输出\n"
+            "「有发布版X个:名称 -- 提交日期」，X 为发布版总数，最多列最新 3 个；没有发布版的项目不输出该行）；\n"
+            "勾选「同时输出项目目录」后，预览会追加目录示例行（固定只输出一层，不可指定层数）。",
             font=(self._font, 9),
             bg=CARD,
             fg=MUTED,
@@ -1079,12 +1198,29 @@ class RepoMarkdownApp:
             wraplength=486,
         ).pack(fill="x", pady=(8, 0))
 
-        # 目录勾选框：默认关闭，层数固定为 1，不提供层数输入
+        # 发布版勾选框：默认关闭，勾选后有发布版的项目额外另起一行，上方预览同步出现发布版示例行
+        self.include_releases_var = tk.BooleanVar(value=False)
+        self.release_check = tk.Checkbutton(
+            box,
+            text="复制是否有发布版（有发布版的项目另起一行输出）",
+            variable=self.include_releases_var,
+            command=self._refresh_preview,
+            font=(self._font, 10),
+            bg=BG,
+            fg=TEXT,
+            activebackground=BG,
+            selectcolor="#FFFFFF",
+            cursor="hand2",
+        )
+        self.release_check.pack(anchor="w", pady=(0, 6))
+
+        # 目录勾选框（放在最后）：默认关闭，层数固定为 1，不提供层数输入；勾选后上方预览出现目录示例行
         self.include_dirs_var = tk.BooleanVar(value=False)
         self.dir_check = tk.Checkbutton(
             box,
             text="同时输出项目目录（固定只输出一层，不可指定层数）",
             variable=self.include_dirs_var,
+            command=self._refresh_preview,
             font=(self._font, 10),
             bg=BG,
             fg=TEXT,
@@ -1242,6 +1378,22 @@ class RepoMarkdownApp:
                 cursor="hand2",
             )
 
+    def _preview_text(self) -> str:
+        """格式预览文本：勾选选项后，在项目 star 行下方按输出顺序追加对应示例行（发布版在前、目录在最后）。"""
+        lines = list(self.PREVIEW_BASE_LINES)
+        releases_var = getattr(self, "include_releases_var", None)
+        if releases_var is not None and bool(releases_var.get()):
+            lines.append(self.PREVIEW_RELEASE_EXAMPLE)
+        dirs_var = getattr(self, "include_dirs_var", None)
+        if dirs_var is not None and bool(dirs_var.get()):
+            lines.append(self.PREVIEW_DIR_EXAMPLE)
+        return "\n".join(lines)
+
+    def _refresh_preview(self) -> None:
+        preview_var = getattr(self, "preview_var", None)
+        if preview_var is not None:
+            preview_var.set(self._preview_text())
+
     def _set_copy_busy(self, busy: bool) -> None:
         if busy:
             self.copy_btn.configure(
@@ -1258,7 +1410,9 @@ class RepoMarkdownApp:
                 cursor="hand2",
             )
         state = "disabled" if busy else "normal"
-        self.dir_check.configure(state=state, cursor="arrow" if busy else "hand2")
+        cursor = "arrow" if busy else "hand2"
+        self.dir_check.configure(state=state, cursor=cursor)
+        self.release_check.configure(state=state, cursor=cursor)
 
     def _set_export_busy(self, busy: bool) -> None:
         state = "disabled" if busy else "normal"
@@ -1274,6 +1428,7 @@ class RepoMarkdownApp:
         self.md_check.configure(state=state, cursor=cursor)
         self.txt_check.configure(state=state, cursor=cursor)
         self.dir_check.configure(state=state, cursor=cursor)
+        self.release_check.configure(state=state, cursor=cursor)
 
     # ----- 后台任务与结果回收（避免在子线程里直接操作 Tk） ------------------
 
@@ -1358,13 +1513,43 @@ class RepoMarkdownApp:
                     repo["_root_entries"] = "获取失败：%s" % str(exc)
         self._queue.put(("status_text", "目录获取完成，正在整理内容…"))
 
-    def _copy_worker(self, token: str, include_dirs: bool = False) -> None:
+    def _fill_releases(self, token: str, repos: List[Dict[str, Any]]) -> None:
+        """逐个仓库读取发布版；单仓失败只标注该项目，限流时停止后续请求，不拖垮整体复制/导出。"""
+        total = len(repos)
+        for idx, repo in enumerate(repos, 1):
+            name = str(repo.get("name") or "")
+            self._queue.put(("status_text", "正在获取发布版（%d/%d）：%s" % (idx, total, name)))
+            try:
+                repo["_releases"] = fetch_repo_releases(repo, token)
+            except AuthError:
+                raise
+            except RateLimitError as exc:
+                # 已限流：当前仓库记录真实原因，剩余仓库不再请求，统一标注未检查
+                repo["_releases"] = {"error": str(exc)}
+                for rest in repos[idx:]:
+                    rest["_releases"] = {"error": "已触发接口限流，未检查"}
+                break
+            except AppError as exc:
+                repo["_releases"] = {"error": str(exc)}
+        self._queue.put(("status_text", "发布版获取完成，正在整理内容…"))
+
+    def _copy_worker(
+        self, token: str, include_dirs: bool = False, include_releases: bool = False
+    ) -> None:
         try:
             repos = fetch_all_repos(token)
             profile = fetch_user_profile(token)
             if include_dirs:
                 self._fill_root_dirs(token, repos)
-            content = format_content(repos, "md", include_dirs=include_dirs, profile=profile)
+            if include_releases:
+                self._fill_releases(token, repos)
+            content = format_content(
+                repos,
+                "md",
+                include_dirs=include_dirs,
+                profile=profile,
+                include_releases=include_releases,
+            )
         except AuthError as exc:
             self._queue.put(("copy_error", ("auth", str(exc))))
         except AppError as exc:
@@ -1374,13 +1559,28 @@ class RepoMarkdownApp:
         else:
             self._queue.put(("copied", (content, len(repos))))
 
-    def _export_worker(self, token: str, target: Path, fmt: str, include_dirs: bool = False) -> None:
+    def _export_worker(
+        self,
+        token: str,
+        target: Path,
+        fmt: str,
+        include_dirs: bool = False,
+        include_releases: bool = False,
+    ) -> None:
         try:
             repos = fetch_all_repos(token)
             profile = fetch_user_profile(token)
             if include_dirs:
                 self._fill_root_dirs(token, repos)
-            content = format_content(repos, fmt, include_dirs=include_dirs, profile=profile)
+            if include_releases:
+                self._fill_releases(token, repos)
+            content = format_content(
+                repos,
+                fmt,
+                include_dirs=include_dirs,
+                profile=profile,
+                include_releases=include_releases,
+            )
             # txt 用 utf-8-sig 兼容 Windows 记事本；md 用标准 utf-8（均兼容换行）
             encoding = "utf-8-sig" if fmt == "txt" else "utf-8"
             with target.open("w", encoding=encoding, newline="\n") as fh:
@@ -1461,7 +1661,8 @@ class RepoMarkdownApp:
         self._set_status("正在从 GitHub 获取全部项目，请稍候…", MUTED)
         token = self.token
         include_dirs = bool(self.include_dirs_var.get())
-        self._start_worker(lambda: self._copy_worker(token, include_dirs))
+        include_releases = bool(self.include_releases_var.get())
+        self._start_worker(lambda: self._copy_worker(token, include_dirs, include_releases))
 
     def _on_copied(self, markdown: str, count: int) -> None:
         self._copying = False
@@ -1521,7 +1722,10 @@ class RepoMarkdownApp:
         self._set_status("正在获取项目并导出到：%s" % str(target), MUTED)
         token = self.token
         include_dirs = bool(self.include_dirs_var.get())
-        self._start_worker(lambda: self._export_worker(token, target, fmt, include_dirs))
+        include_releases = bool(self.include_releases_var.get())
+        self._start_worker(
+            lambda: self._export_worker(token, target, fmt, include_dirs, include_releases)
+        )
 
     def _on_exported(self, path: str, fmt: str, count: int) -> None:
         self._exporting = False
