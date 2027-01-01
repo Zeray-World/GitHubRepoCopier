@@ -2211,6 +2211,17 @@ class RepoMarkdownApp:
                         % (idx, total_repos, full_name, h, i, result["scanned_files"], result["candidate_files"]),
                         tag,
                     )
+                elif result.get("skipped_errors") or result.get("truncated_tree"):
+                    notes = []
+                    if result.get("truncated_tree"):
+                        notes.append("GitHub 文件树被截断")
+                    if result.get("skipped_errors"):
+                        notes.append("%d 个候选文件读取失败被跳过" % result["skipped_errors"])
+                    post_log(
+                        "[%d/%d] [未完整检查] %s：%s，不能视为安全（内容扫描 %d/%d 个文件）"
+                        % (idx, total_repos, full_name, "、".join(notes), result["scanned_files"], result["candidate_files"]),
+                        "info",
+                    )
                 else:
                     post_log(
                         "[%d/%d] [安全] %s：未发现风险（内容扫描 %d/%d 个文件）"
