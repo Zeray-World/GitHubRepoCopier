@@ -901,10 +901,18 @@ def build_scan_report(
     """生成已脱敏的 Markdown 报告（报告本身不含完整密钥，可直接保存或转发核对）。"""
     high_total = sum(len(r["high"]) for r in results)
     info_total = sum(len(r["info"]) for r in results)
+    has_incomplete = any(
+        r["status"] in ("failed", "empty", "cancelled")
+        or r["skipped_errors"]
+        or r["truncated_tree"]
+        for r in results
+    )
     if abort_reason:
         state_text = "中止（%s），以下为已完成部分的结果" % abort_reason
     elif cancelled:
         state_text = "已手动取消，以下为已完成部分的结果"
+    elif has_incomplete:
+        state_text = "扫描流程结束，但含未完整检查的仓库（见第三节）"
     else:
         state_text = "全部完成"
 
@@ -948,12 +956,18 @@ def build_scan_report(
             loc = "%s:%d" % (item["path"], item["line"]) if item.get("line") else item["path"]
             lines.append("- 【提示】%s｜位置：`%s`｜命中：`%s`" % (item["kind"], loc, item["preview"]))
         if r["skipped_errors"]:
-            lines.append("- 备注：有 %d 个文件拉取失败被跳过（%s）" % (r["skipped_errors"], "不影响其余结果"))
+            lines.append("- 备注：有 %d 个文件拉取失败被跳过，本仓库内容覆盖不完整（其余已读文件已扫描）" % r["skipped_errors"])
+        if r["truncated_tree"]:
+            lines.append("- 备注：GitHub 文件树被截断，部分文件未纳入扫描，覆盖不完整。")
         if r["status"] == "cancelled":
             lines.append("- 备注：该仓库在内容扫描中途被取消，覆盖不完整。")
         lines.append("")
 
-    clean = [r for r in results if r["status"] == "done" and not r["high"] and not r["info"]]
+    clean = [
+        r for r in results
+        if r["status"] == "done" and not r["high"] and not r["info"]
+        and not r["skipped_errors"] and not r["truncated_tree"]
+    ]
     lines += ["---", "", "## 二、已完整检查且未发现风险的仓库（%d 个）" % len(clean), ""]
     for r in clean:
         lines.append("- %s（扫描内容文件 %d / %d 个）" % (r["full_name"], r["scanned_files"], r["candidate_files"]))
@@ -961,7 +975,12 @@ def build_scan_report(
         lines.append("无")
     lines.append("")
 
-    incomplete = [r for r in results if r["status"] in ("failed", "empty") or r["status"] == "cancelled"]
+    incomplete = [
+        r for r in results
+        if r["status"] in ("failed", "empty", "cancelled")
+        or r["skipped_errors"]
+        or r["truncated_tree"]
+    ]
     if incomplete:
         lines += ["---", "", "## 三、空仓库或未完整检查的仓库（%d 个）" % len(incomplete), ""]
         for r in incomplete:
@@ -970,7 +989,16 @@ def build_scan_report(
             elif r["status"] == "failed":
                 reason = "检查失败：%s" % r["error"]
             else:
-                reason = "扫描中途取消（内容仅覆盖 %d/%d）" % (r["scanned_files"], r["candidate_files"])
+                parts = []
+                if r["status"] == "cancelled":
+                    parts.append("扫描中途取消（内容仅覆盖 %d/%d）" % (r["scanned_files"], r["candidate_files"]))
+                if r["truncated_tree"]:
+                    parts.append("GitHub 文件树被截断，部分文件未纳入扫描")
+                if r["skipped_errors"]:
+                    parts.append("%d 个候选文件读取失败被跳过（未读取这些文件内容）" % r["skipped_errors"])
+                if r["high"] or r["info"]:
+                    parts.append("本仓库另有风险命中，详见第一节")
+                reason = "；".join(parts) or "覆盖不完整"
             lines.append("- %s：%s" % (r["full_name"], reason))
         lines.append("")
 
