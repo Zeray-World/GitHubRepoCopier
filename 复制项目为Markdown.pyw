@@ -317,17 +317,21 @@ def fetch_repo_releases(
     batch, headers = _request_json_ex(base + "?per_page=100", token)
     if not isinstance(batch, list):
         raise AppError("GitHub 返回的发布版数据格式不符合预期。")
-    total = len(batch)
+    # 有推送权限的 Token 会拿到未发布的草稿，草稿不算已发布版本；先剔除草稿再截取最新 keep 个
+    published = [r for r in batch if isinstance(r, dict) and not r.get("draft")]
+    total = len(published)
     link = headers.get("link", "")
     if len(batch) >= 100 and 'rel="next"' in link:
         last_page = _link_last_page(link)
         if last_page > 1:
             tail, _ = _request_json_ex("%s?per_page=100&page=%d" % (base, last_page), token)
             if isinstance(tail, list):
-                total = (last_page - 1) * 100 + len(tail)
+                tail_published = sum(1 for r in tail if isinstance(r, dict) and not r.get("draft"))
+                total = (last_page - 1) * 100 + tail_published
+                total = max(total, len(published))
 
     items: List[Dict[str, str]] = []
-    for release in batch[: max(1, keep)]:
+    for release in published[: max(1, keep)]:
         if not isinstance(release, dict):
             continue
         name = _clean_inline(release.get("name")) or _clean_inline(release.get("tag_name")) or "未命名"
@@ -861,6 +865,7 @@ def scan_single_repo(
         "total_blobs": 0,
         "truncated_tree": False,
         "skipped_errors": 0,
+        "skipped_by_limit": 0,
     }
 
     try:
@@ -912,6 +917,7 @@ def scan_single_repo(
     # 3. 小体积文本文件内容扫描
     selected, candidate_total = select_scan_files(entries)
     result["candidate_files"] = candidate_total
+    result["skipped_by_limit"] = max(0, candidate_total - len(selected))
     progress_cb(0, len(selected), "")
 
     for done, item in enumerate(selected):
@@ -951,6 +957,7 @@ def build_scan_report(
         r["status"] in ("failed", "empty", "cancelled")
         or r["skipped_errors"]
         or r["truncated_tree"]
+        or r.get("skipped_by_limit", 0)
         for r in results
     )
     if abort_reason:
@@ -1005,6 +1012,8 @@ def build_scan_report(
             lines.append("- 备注：有 %d 个文件拉取失败被跳过，本仓库内容覆盖不完整（其余已读文件已扫描）" % r["skipped_errors"])
         if r["truncated_tree"]:
             lines.append("- 备注：GitHub 文件树被截断，部分文件未纳入扫描，覆盖不完整。")
+        if r.get("skipped_by_limit"):
+            lines.append("- 备注：受单仓库内容抽检上限限制，有 %d 个候选文件未做内容扫描，覆盖不完整。" % r["skipped_by_limit"])
         if r["status"] == "cancelled":
             lines.append("- 备注：该仓库在内容扫描中途被取消，覆盖不完整。")
         lines.append("")
@@ -1013,6 +1022,7 @@ def build_scan_report(
         r for r in results
         if r["status"] == "done" and not r["high"] and not r["info"]
         and not r["skipped_errors"] and not r["truncated_tree"]
+        and not r.get("skipped_by_limit", 0)
     ]
     lines += ["---", "", "## 二、已完整检查且未发现风险的仓库（%d 个）" % len(clean), ""]
     for r in clean:
@@ -1026,6 +1036,7 @@ def build_scan_report(
         if r["status"] in ("failed", "empty", "cancelled")
         or r["skipped_errors"]
         or r["truncated_tree"]
+        or r.get("skipped_by_limit", 0)
     ]
     if incomplete:
         lines += ["---", "", "## 三、空仓库或未完整检查的仓库（%d 个）" % len(incomplete), ""]
@@ -1040,6 +1051,8 @@ def build_scan_report(
                     parts.append("扫描中途取消（内容仅覆盖 %d/%d）" % (r["scanned_files"], r["candidate_files"]))
                 if r["truncated_tree"]:
                     parts.append("GitHub 文件树被截断，部分文件未纳入扫描")
+                if r.get("skipped_by_limit"):
+                    parts.append("%d 个候选文件超出内容抽检上限未扫描内容（上限 %d 个/仓库）" % (r["skipped_by_limit"], SCAN_MAX_FILES_PER_REPO))
                 if r["skipped_errors"]:
                     parts.append("%d 个候选文件读取失败被跳过（未读取这些文件内容）" % r["skipped_errors"])
                 if r["high"] or r["info"]:
@@ -2324,10 +2337,12 @@ class RepoMarkdownApp:
                         % (idx, total_repos, full_name, h, i, result["scanned_files"], result["candidate_files"]),
                         tag,
                     )
-                elif result.get("skipped_errors") or result.get("truncated_tree"):
+                elif result.get("skipped_errors") or result.get("truncated_tree") or result.get("skipped_by_limit"):
                     notes = []
                     if result.get("truncated_tree"):
                         notes.append("GitHub 文件树被截断")
+                    if result.get("skipped_by_limit"):
+                        notes.append("%d 个候选文件超出抽检上限未扫描内容" % result["skipped_by_limit"])
                     if result.get("skipped_errors"):
                         notes.append("%d 个候选文件读取失败被跳过" % result["skipped_errors"])
                     post_log(
