@@ -1125,14 +1125,16 @@ class RepoMarkdownApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._apply_window_height(self.TOKEN_HEIGHT)
 
-    def _apply_window_height(self, height: int) -> None:
-        """两个视图高度不同：Token 视图较矮，带格式说明的主视图较高。"""
+    def _apply_window_height(self, height: int) -> int:
+        """两个视图高度不同：按屏幕可用高度收敛并居中，避免窗口底部掉出屏幕被任务栏遮住。"""
         width = self.WINDOW_WIDTH
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
+        height = min(height, max(460, screen_h - 100))
         x = max(0, (screen_w - width) // 2)
-        y = max(0, (screen_h - height) // 2 - 20)
+        y = max(0, min((screen_h - height) // 2 - 20, screen_h - height - 70))
         self.root.geometry("%dx%d+%d+%d" % (width, height, x, y))
+        return height
 
     def _build_token_view(self) -> None:
         self.token_frame = tk.Frame(self.root, bg=BG)
@@ -1217,6 +1219,23 @@ class RepoMarkdownApp:
 
     def _build_main_view(self) -> None:
         self.main_frame = tk.Frame(self.root, bg=BG)
+        # 底部进度区先 pack 固定占位：无论窗口被拉多小，进度条和进度提示始终完整可见
+        bottom_bar = tk.Frame(self.main_frame, bg=BG)
+        bottom_bar.pack(side="bottom", fill="x", padx=24, pady=(8, 14))
+        self.main_progress = ttk.Progressbar(bottom_bar, mode="determinate", maximum=100, value=0)
+        self.main_progress.pack(fill="x", pady=(0, 8))
+        self.status_var = tk.StringVar(value="复制到剪贴板，或勾选 MD / txt 导出为文件")
+        self.status_label = tk.Label(
+            bottom_bar,
+            textvariable=self.status_var,
+            font=(self._font, 9, "bold"),
+            bg=BG,
+            fg=TEXT,
+            justify="center",
+            wraplength=490,
+        )
+        self.status_label.pack(fill="x")
+
         box = tk.Frame(self.main_frame, bg=BG)
         box.pack(expand=True)
 
@@ -1418,22 +1437,12 @@ class RepoMarkdownApp:
         )
         self.scan_btn.pack(pady=(16, 0))
 
-        self.status_var = tk.StringVar(value="复制到剪贴板，或勾选 MD / txt 导出为文件")
-        self.status_label = tk.Label(
-            box,
-            textvariable=self.status_var,
-            font=(self._font, 9),
-            bg=BG,
-            fg=MUTED,
-            justify="center",
-            wraplength=490,
-        )
-        self.status_label.pack(pady=(12, 0))
-
     # ----- 视图切换与文字 --------------------------------------------------
 
     def _show_token(self) -> None:
         self.main_frame.pack_forget()
+        self.root.minsize(0, 0)
+        self.root.resizable(False, False)
         self.token_frame.pack(fill="both", expand=True)
         self._apply_window_height(self.TOKEN_HEIGHT)
         self.current_view = "token"
@@ -1441,8 +1450,10 @@ class RepoMarkdownApp:
 
     def _show_main(self) -> None:
         self.token_frame.pack_forget()
+        self.root.resizable(True, True)
+        actual_h = self._apply_window_height(self.MAIN_HEIGHT)
+        self.root.minsize(520, min(actual_h, 580))
         self.main_frame.pack(fill="both", expand=True)
-        self._apply_window_height(self.MAIN_HEIGHT)
         self.current_view = "main"
 
     def _set_token_message(self, text: str, color: str = DANGER) -> None:
@@ -1511,6 +1522,7 @@ class RepoMarkdownApp:
         self.dir_check.configure(state=state, cursor=cursor)
         self.release_check.configure(state=state, cursor=cursor)
         self.summary_check.configure(state=state, cursor=cursor)
+        self._set_main_progress_busy(busy)
 
     def _set_export_busy(self, busy: bool) -> None:
         state = "disabled" if busy else "normal"
@@ -1528,6 +1540,16 @@ class RepoMarkdownApp:
         self.dir_check.configure(state=state, cursor=cursor)
         self.release_check.configure(state=state, cursor=cursor)
         self.summary_check.configure(state=state, cursor=cursor)
+        self._set_main_progress_busy(busy)
+
+    def _set_main_progress_busy(self, busy: bool) -> None:
+        bar = self.main_progress
+        bar.stop()
+        if busy:
+            bar.configure(mode="indeterminate", maximum=100, value=0)
+            bar.start(100)
+        else:
+            bar.configure(mode="determinate", maximum=100, value=0)
 
     # ----- 后台任务与结果回收（避免在子线程里直接操作 Tk） ------------------
 
@@ -1573,7 +1595,14 @@ class RepoMarkdownApp:
         elif kind == "export_error":
             self._on_export_error(payload[0], payload[1], payload[2])
         elif kind == "status_text":
-            self._set_status(str(payload), MUTED)
+            self._set_status(str(payload), TEXT)
+        elif kind == "main_progress":
+            done_n, total_n = payload
+            bar = self.main_progress
+            bar.stop()
+            if str(bar.cget("mode")) != "determinate":
+                bar.configure(mode="determinate")
+            bar.configure(maximum=max(1, total_n), value=done_n)
         elif kind == "scan_status":
             self._on_scan_status(payload)
         elif kind == "scan_log":
@@ -1601,6 +1630,7 @@ class RepoMarkdownApp:
         for idx, repo in enumerate(repos, 1):
             name = str(repo.get("name") or "")
             self._queue.put(("status_text", "正在获取一层目录（%d/%d）：%s" % (idx, total, name)))
+            self._queue.put(("main_progress", (idx, total)))
             try:
                 repo["_root_entries"] = fetch_repo_root_entries(repo, token)
             except AuthError:
@@ -1618,6 +1648,7 @@ class RepoMarkdownApp:
         for idx, repo in enumerate(repos, 1):
             name = str(repo.get("name") or "")
             self._queue.put(("status_text", "正在获取发布版（%d/%d）：%s" % (idx, total, name)))
+            self._queue.put(("main_progress", (idx, total)))
             try:
                 repo["_releases"] = fetch_repo_releases(repo, token)
             except AuthError:
