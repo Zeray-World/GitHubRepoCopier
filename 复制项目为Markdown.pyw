@@ -674,7 +674,7 @@ _RAW_SECRET_RULES = [
     ("Slack Token", r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b", "high", 0),
     ("Stripe 密钥", r"\b[rs]k_live_[0-9a-zA-Z]{16,}\b", "high", 0),
     ("JWT 令牌（可能为测试用途）", r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", "info", 0),
-    ("疑似硬编码密码/Token 赋值", r"(?i)\b(?:api[_-]?key|secret|token|password|passwd|access[_-]?key|auth[_-]?token)\b\s*[\"']?\s*[:=]\s*[\"']([^\"'\s]{8,})[\"']", "info", 1),
+    ("疑似硬编码密码/Token 赋值", r"(?i)(?<![A-Za-z0-9])(?:api[_-]?key|secret|token|password|passwd|access[_-]?key|auth[_-]?token)\b\s*[\"']?\s*[:=]\s*(?:[\"']([^\"'\s]{8,})[\"']|([^\s\"'#,;]{8,}))", "info", 1),
     ("疑似手机号（隐私）", r"(?<!\d)1[3-9]\d{9}(?!\d)", "info", 0),
     ("疑似身份证号（隐私）", r"(?<![0-9A-Za-z])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9A-Za-z])", "info", 0),
 ]
@@ -695,6 +695,8 @@ def mask_secret(value: str) -> str:
         return value[:3] + "*" * 13 + value[-2:]
     if n <= 6:
         return "*" * n
+    if n < 16:
+        return value[:2] + "*" * (n - 2)
     return value[:4] + "..." + value[-3:]
 
 
@@ -795,7 +797,9 @@ def scan_text_for_secrets(text: str, path: str) -> List[Dict[str, Any]]:
         count = 0
         for match in regex.finditer(text):
             raw_value = match.group(group_index)
-            if group_index != 0 and _is_placeholder_value(raw_value):
+            if group_index != 0 and raw_value is None:
+                raw_value = match.group(group_index + 1)
+            if group_index != 0 and (not raw_value or _is_placeholder_value(raw_value)):
                 continue
             preview = mask_secret(raw_value)
             key = (label, raw_value)
