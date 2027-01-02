@@ -246,6 +246,7 @@ def fetch_user_profile(token: str) -> Dict[str, str]:
         "name": str(data.get("name") or "").strip(),
         "bio": " ".join(str(data.get("bio") or "").split()),
         "html_url": str(data.get("html_url") or "").strip(),
+        "created_at": str(data.get("created_at") or "").strip(),
     }
 
 
@@ -467,20 +468,50 @@ def _escape_md(text: str) -> str:
     return text
 
 
+def _repo_stars(repo: Dict[str, Any]) -> int:
+    stars = repo.get("stargazers_count")
+    if isinstance(stars, int) and not isinstance(stars, bool) and stars >= 0:
+        return stars
+    return 0
+
+
+def _account_created_date(profile: Optional[Dict[str, str]]) -> str:
+    info = profile or {}
+    created = _parse_github_time(info.get("created_at"))
+    return created.astimezone().strftime("%Y-%m-%d") if created is not None else ""
+
+
+def _summary_line(repos: List[Dict[str, Any]]) -> str:
+    total_stars = sum(_repo_stars(repo) for repo in repos)
+    if repos:
+        min_repo = min(repos, key=_repo_stars)
+        max_repo = max(repos, key=_repo_stars)
+        min_part = "%s(%d)" % (_clean_inline(min_repo.get("name")) or "未命名", _repo_stars(min_repo))
+        max_part = "%s(%d)" % (_clean_inline(max_repo.get("name")) or "未命名", _repo_stars(max_repo))
+    else:
+        min_part = max_part = "无"
+    return "总项目数:%d ;总star:%d;star最多/少:%s/%s" % (
+        len(repos), total_stars, min_part, max_part
+    )
+
+
 def format_markdown(
     repos: List[Dict[str, Any]],
     include_dirs: bool = False,
     profile: Optional[Dict[str, str]] = None,
     include_releases: bool = False,
+    include_summary: bool = False,
 ) -> str:
     """真正的 Markdown 文档：个人信息头部 + 一级标题 + 每个项目二级标题与无序列表。"""
     info = profile or {}
     login = _clean_inline(info.get("login")) or "未知"
+    created_text = _account_created_date(info)
+    login_text = "%s（账号创建时间：%s）" % (_escape_md(login), created_text) if created_text else _escape_md(login)
     bio = _clean_inline(info.get("bio")) or "无"
     lines = [
         "# GitHub 项目汇总",
         "",
-        "- 用户名：%s" % _escape_md(login),
+        "- 用户名：%s" % login_text,
         "- GitHub 个人简介：%s" % _escape_md(bio),
         "- 导出时间：%s" % datetime.now().strftime("%Y-%m-%d %H:%M"),
         "- 项目数量：%d" % len(repos),
@@ -544,6 +575,8 @@ def format_markdown(
                     lines.append("  - `%s`" % _md_inline_code(entry))
             else:
                 lines.append("- **目录（仅一层）**：%s" % _escape_md(note))
+    if include_summary:
+        lines += ["", _summary_line(repos)]
     return "\n".join(lines) + "\n"
 
 
@@ -552,17 +585,23 @@ def format_plain_text(
     include_dirs: bool = False,
     profile: Optional[Dict[str, str]] = None,
     include_releases: bool = False,
+    include_summary: bool = False,
 ) -> str:
     """开头为用户名与个人简介，之后每个项目一个四行（或含目录/发布版）文本块。"""
     info = profile or {}
     login = _clean_inline(info.get("login")) or "未知"
+    created_text = _account_created_date(info)
+    login_text = "%s（账号创建时间：%s）" % (login, created_text) if created_text else login
     bio = _clean_inline(info.get("bio")) or "无"
     body = "\n\n".join(
         format_repo(repo, include_dirs=include_dirs, include_releases=include_releases)
         for repo in repos
     )
-    header = "用户名: %s\n个人简介: %s" % (login, bio)
-    return header + ("\n\n" + body + "\n" if body else "\n")
+    header = "用户名: %s\n个人简介: %s" % (login_text, bio)
+    text = header + ("\n\n" + body if body else "")
+    if include_summary:
+        text += "\n\n" + _summary_line(repos)
+    return text + "\n"
 
 
 def format_content(
@@ -571,13 +610,16 @@ def format_content(
     include_dirs: bool = False,
     profile: Optional[Dict[str, str]] = None,
     include_releases: bool = False,
+    include_summary: bool = False,
 ) -> str:
     if fmt == "md":
         return format_markdown(
-            repos, include_dirs=include_dirs, profile=profile, include_releases=include_releases
+            repos, include_dirs=include_dirs, profile=profile,
+            include_releases=include_releases, include_summary=include_summary,
         )
     return format_plain_text(
-        repos, include_dirs=include_dirs, profile=profile, include_releases=include_releases
+        repos, include_dirs=include_dirs, profile=profile,
+        include_releases=include_releases, include_summary=include_summary,
     )
 
 
@@ -1022,10 +1064,10 @@ class RepoMarkdownApp:
 
     WINDOW_WIDTH = 560
     TOKEN_HEIGHT = 320
-    MAIN_HEIGHT = 720
+    MAIN_HEIGHT = 760
     # 格式预览的基础行（与 txt 导出结构一致）；勾选选项后在 star 行下方按输出顺序动态追加示例行
     PREVIEW_BASE_LINES = (
-        "用户名: GitHub用户名",
+        "用户名: GitHub用户名（账号创建时间：YYYY-MM-DD）",
         "个人简介: GitHub bio（无则填无）",
         "",
         "项目名: 项目名称",
@@ -1038,6 +1080,7 @@ class RepoMarkdownApp:
         "有发布版12个:名称1 -- YYYY-MM-DD；名称2 -- YYYY-MM-DD；名称3 -- YYYY-MM-DD"
     )
     PREVIEW_DIR_EXAMPLE = "项目目录（一层）: src/、README.md"
+    PREVIEW_SUMMARY_EXAMPLE = "总项目数:12 ;总star:345;star最多/少:最少项目名(1)/最多项目名(88)"
 
     def __init__(self, root: tk.Tk, token_file: Optional[Path] = None) -> None:
         self.root = root
@@ -1194,7 +1237,7 @@ class RepoMarkdownApp:
         ).pack(fill="x")
         tk.Label(
             format_inner,
-            text="开头固定附用户名与 GitHub 个人简介；每个项目之间空一行，无内容填「无」。",
+            text="开头固定附用户名（含账号创建时间）与 GitHub 个人简介；每个项目之间空一行，无内容填「无」。",
             font=(self._font, 9),
             bg=CARD,
             fg=MUTED,
@@ -1244,7 +1287,7 @@ class RepoMarkdownApp:
         )
         self.release_check.pack(anchor="w", pady=(0, 6))
 
-        # 目录勾选框（放在最后）：默认关闭，层数固定为 1，不提供层数输入；勾选后上方预览出现目录示例行
+        # 目录勾选框：默认关闭，层数固定为 1，不提供层数输入；勾选后上方预览出现目录示例行
         self.include_dirs_var = tk.BooleanVar(value=False)
         self.dir_check = tk.Checkbutton(
             box,
@@ -1258,7 +1301,23 @@ class RepoMarkdownApp:
             selectcolor="#FFFFFF",
             cursor="hand2",
         )
-        self.dir_check.pack(anchor="w", pady=(0, 10))
+        self.dir_check.pack(anchor="w", pady=(0, 6))
+
+        # 结尾汇总勾选框（放在最后）：默认关闭，勾选后在全部项目末尾追加一行统计
+        self.include_summary_var = tk.BooleanVar(value=False)
+        self.summary_check = tk.Checkbutton(
+            box,
+            text="结尾加一条汇总（总项目数、总star、star最多/少项目）",
+            variable=self.include_summary_var,
+            command=self._refresh_preview,
+            font=(self._font, 10),
+            bg=BG,
+            fg=TEXT,
+            activebackground=BG,
+            selectcolor="#FFFFFF",
+            cursor="hand2",
+        )
+        self.summary_check.pack(anchor="w", pady=(0, 10))
 
         self.copy_btn = tk.Button(
             box,
@@ -1417,6 +1476,10 @@ class RepoMarkdownApp:
         dirs_var = getattr(self, "include_dirs_var", None)
         if dirs_var is not None and bool(dirs_var.get()):
             lines.append(self.PREVIEW_DIR_EXAMPLE)
+        summary_var = getattr(self, "include_summary_var", None)
+        if summary_var is not None and bool(summary_var.get()):
+            lines.append("")
+            lines.append(self.PREVIEW_SUMMARY_EXAMPLE)
         return "\n".join(lines)
 
     def _refresh_preview(self) -> None:
@@ -1443,6 +1506,7 @@ class RepoMarkdownApp:
         cursor = "arrow" if busy else "hand2"
         self.dir_check.configure(state=state, cursor=cursor)
         self.release_check.configure(state=state, cursor=cursor)
+        self.summary_check.configure(state=state, cursor=cursor)
 
     def _set_export_busy(self, busy: bool) -> None:
         state = "disabled" if busy else "normal"
@@ -1459,6 +1523,7 @@ class RepoMarkdownApp:
         self.txt_check.configure(state=state, cursor=cursor)
         self.dir_check.configure(state=state, cursor=cursor)
         self.release_check.configure(state=state, cursor=cursor)
+        self.summary_check.configure(state=state, cursor=cursor)
 
     # ----- 后台任务与结果回收（避免在子线程里直接操作 Tk） ------------------
 
@@ -1564,7 +1629,11 @@ class RepoMarkdownApp:
         self._queue.put(("status_text", "发布版获取完成，正在整理内容…"))
 
     def _copy_worker(
-        self, token: str, include_dirs: bool = False, include_releases: bool = False
+        self,
+        token: str,
+        include_dirs: bool = False,
+        include_releases: bool = False,
+        include_summary: bool = False,
     ) -> None:
         try:
             repos = fetch_all_repos(token)
@@ -1579,6 +1648,7 @@ class RepoMarkdownApp:
                 include_dirs=include_dirs,
                 profile=profile,
                 include_releases=include_releases,
+                include_summary=include_summary,
             )
         except AuthError as exc:
             self._queue.put(("copy_error", ("auth", str(exc))))
@@ -1596,6 +1666,7 @@ class RepoMarkdownApp:
         fmt: str,
         include_dirs: bool = False,
         include_releases: bool = False,
+        include_summary: bool = False,
     ) -> None:
         try:
             repos = fetch_all_repos(token)
@@ -1610,6 +1681,7 @@ class RepoMarkdownApp:
                 include_dirs=include_dirs,
                 profile=profile,
                 include_releases=include_releases,
+                include_summary=include_summary,
             )
             # txt 用 utf-8-sig 兼容 Windows 记事本；md 用标准 utf-8（均兼容换行）
             encoding = "utf-8-sig" if fmt == "txt" else "utf-8"
@@ -1692,7 +1764,10 @@ class RepoMarkdownApp:
         token = self.token
         include_dirs = bool(self.include_dirs_var.get())
         include_releases = bool(self.include_releases_var.get())
-        self._start_worker(lambda: self._copy_worker(token, include_dirs, include_releases))
+        include_summary = bool(self.include_summary_var.get())
+        self._start_worker(
+            lambda: self._copy_worker(token, include_dirs, include_releases, include_summary)
+        )
 
     def _on_copied(self, markdown: str, count: int) -> None:
         self._copying = False
@@ -1753,8 +1828,11 @@ class RepoMarkdownApp:
         token = self.token
         include_dirs = bool(self.include_dirs_var.get())
         include_releases = bool(self.include_releases_var.get())
+        include_summary = bool(self.include_summary_var.get())
         self._start_worker(
-            lambda: self._export_worker(token, target, fmt, include_dirs, include_releases)
+            lambda: self._export_worker(
+                token, target, fmt, include_dirs, include_releases, include_summary
+            )
         )
 
     def _on_exported(self, path: str, fmt: str, count: int) -> None:
